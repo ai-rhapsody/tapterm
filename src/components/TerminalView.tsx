@@ -22,6 +22,7 @@ import {
 import { useStore, type Tab } from "../store/useStore";
 import { themeById } from "../lib/themes";
 import { fontFamilyCss } from "../lib/fonts";
+import { makeClipboardAddon } from "../lib/clipboard";
 import { HostModal } from "./modals/HostModal";
 
 const SEARCH_OPTS = {
@@ -93,6 +94,7 @@ export function TerminalView({ tab }: { tab: Tab }) {
     term.loadAddon(fit);
     term.loadAddon(searchAddon);
     term.loadAddon(new WebLinksAddon());
+    term.loadAddon(makeClipboardAddon()); // OSC 52 → system clipboard
     term.open(el);
     fit.fit();
     termRef.current = term;

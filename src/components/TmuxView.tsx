@@ -22,6 +22,7 @@ import {
 import { useStore, type Tab } from "../store/useStore";
 import { themeById } from "../lib/themes";
 import { fontFamilyCss } from "../lib/fonts";
+import { makeClipboardAddon } from "../lib/clipboard";
 import { SplitPane } from "./SplitPane";
 import { collectPanes, parseLayout, type LayoutNode, type PaneRect, type TmuxWindow } from "../lib/tmuxLayout";
 
@@ -503,6 +504,7 @@ function PaneTerminal({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    term.loadAddon(makeClipboardAddon()); // OSC 52 → system clipboard
     term.open(el);
     // Measure the real cell size once (for the viewport → client-size math) — but
     // do NOT fit-to-pixels: the pane grid must equal tmux's pane size, otherwise
