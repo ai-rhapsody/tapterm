@@ -48,6 +48,10 @@ export function TmuxView({ tab }: { tab: Tab }) {
   // tab instead of auto-reattaching into a freshly recreated session. Cleared
   // when a windows snapshot shows survivors or on error.
   const expectingCloseRef = useRef(false);
+  // Last backend diagnostic (e.g. "tmux did not start control mode…"), shown in
+  // the placeholder and used as the final error so a hang is never silent.
+  const lastErrorRef = useRef<string>("");
+  const [lastError, setLastError] = useState("");
 
   const setTabStatus = useStore((s) => s.setTabStatus);
   const closeTab = useStore((s) => s.closeTab);
@@ -145,7 +149,7 @@ export function TmuxView({ tab }: { tab: Tab }) {
         setTabStatus(
           tab.id,
           "error",
-          errMsg || "tmux reconnect failed — is tmux installed on the host?",
+          errMsg || lastErrorRef.current || "tmux reconnect failed — is tmux installed on the host?",
         );
         for (const { term } of paneTermsRef.current.values())
           term.write("\r\n\x1b[31m[ tmux reconnect failed — check that tmux is installed ]\x1b[0m\r\n");
@@ -209,11 +213,14 @@ export function TmuxView({ tab }: { tab: Tab }) {
       // failed kill also voids any close-tab intent.
       const uError = await listen<{ message: string }>(
         `tmux://error/${tab.id}`,
-        () => {
+        (e) => {
           // A command-level %error (e.g. a kill/query targeting an already-gone
           // pane during teardown) is NOT a connection failure — the session is
           // still alive. Do NOT mark the tab errored (red) and do NOT void the
           // close intent (killing the last window legitimately ends the session).
+          // Only surface it as a diagnostic while we have no windows yet (startup).
+          lastErrorRef.current = e.payload.message;
+          setLastError(e.payload.message);
         },
       );
       if (disposed) {
@@ -225,9 +232,10 @@ export function TmuxView({ tab }: { tab: Tab }) {
         return;
       }
       unlisteners.push(uOutput, uWindows, uLayout, uClosed, uError);
+      // Connect only after every listener exists so early events are never lost
+      // (and a StrictMode throwaway mount, disposed above, never opens at all).
+      connect();
     })();
-
-    connect();
 
     // Whole-viewport resize → refresh-client -C, using the measured cell size.
     const box = containerRef.current;
@@ -425,7 +433,12 @@ export function TmuxView({ tab }: { tab: Tab }) {
       />
       <div ref={containerRef} className="relative min-h-0 flex-1">
         {windows.length === 0 && (
-          <div className="p-3 text-xs opacity-60">connecting tmux…</div>
+          <div className="p-3 text-xs opacity-60">
+            connecting tmux…
+            {lastError && (
+              <pre className="mt-2 whitespace-pre-wrap text-danger opacity-100">{lastError}</pre>
+            )}
+          </div>
         )}
         {/* Keep every window mounted (display toggle) so switching windows never
             disposes a pane's xterm and loses its content. */}

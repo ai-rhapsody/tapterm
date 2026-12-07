@@ -111,6 +111,12 @@ impl TmuxManager {
         params: ConnectParams,
         session: String,
     ) -> anyhow::Result<()> {
+        // A re-open with the same id (React StrictMode remount, reconnect) must not
+        // leave the previous connection running alongside the new one.
+        if let Some(old) = self.sessions.lock().await.remove(&id) {
+            let _ = old.send(TmuxCmd::Close);
+        }
+        let session = sanitize_session_name(&session);
         let (handle, keepalive) = self.ssh.connect(&params).await?; // reuse TOFU/auth/jump
         let channel = handle.channel_open_session().await?;
         channel
@@ -128,7 +134,16 @@ impl TmuxManager {
                 ],
             )
             .await?;
-        channel.request_shell(true).await?;
+        // Run tmux via `exec` instead of typing into an interactive shell, so rc
+        // files / MOTD / an auto-attach-to-tmux in .bashrc / zsh's `%` prompt can't
+        // interfere, and a missing tmux closes the channel (-> visible error)
+        // instead of leaving a live shell that never speaks control mode. The
+        // login shell (-l) provides the user's PATH (e.g. Homebrew); `env -u TMUX`
+        // avoids tmux's "sessions should be nested with care" refusal.
+        let cmd = format!(
+            "exec \"${{SHELL:-/bin/sh}}\" -lc 'exec env -u TMUX tmux -CC new -A -s {session}'"
+        );
+        channel.exec(true, cmd.as_bytes()).await?;
 
         let init_cols = params.cols;
         let init_rows = params.rows;
@@ -142,11 +157,11 @@ impl TmuxManager {
             let mut channel = channel;
             let mut parser = Parser::new();
 
-            // 1. Launch control mode (NOT enqueued — it is a shell command, not a
-            //    control reply).
-            let _ = channel
-                .data(format!("tmux -CC new -A -s {session}\n").as_bytes())
-                .await;
+            // 1. tmux was launched by the exec request above. On attach it emits one
+            //    %begin/%end block for the initial new-session command that we did
+            //    not write ourselves: reserve a Pending slot for it so the FIFO
+            //    stays aligned with every command we send afterwards.
+            parser.pending.push_back(Pending::Generic);
 
             // 1b. Session setup (each line is a control command -> one %begin/%end
             //     block, so each gets a Pending::Generic that the FIFO discards):
@@ -167,8 +182,24 @@ impl TmuxManager {
                 parser.pending.push_back(Pending::Generic);
             }
 
+            // If tmux never starts speaking control mode (nested tmux, wrapper
+            // script, hung login shell…) fail loudly instead of hanging forever.
+            let bootstrap_timeout = tokio::time::sleep(std::time::Duration::from_secs(12));
+            tokio::pin!(bootstrap_timeout);
+
             loop {
                 tokio::select! {
+                    _ = &mut bootstrap_timeout, if !parser.bootstrapped => {
+                        let head = parser.raw_head.trim();
+                        let message = if head.is_empty() {
+                            "tmux did not respond within 12s (no output from the host)".to_string()
+                        } else {
+                            format!("tmux did not start control mode within 12s. Host output: {head}")
+                        };
+                        emit(&app, &id, Emit::Error(ErrorEvt { message }));
+                        let _ = channel.eof().await;
+                        break;
+                    }
                     msg = channel.wait() => match msg {
                         Some(ChannelMsg::Data { ref data })
                         | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
@@ -244,6 +275,15 @@ impl TmuxManager {
             let _ = tx.send(TmuxCmd::Close);
         }
     }
+}
+
+/// Keep only characters safe inside the single-quoted remote command.
+fn sanitize_session_name(s: &str) -> String {
+    let c: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if c.is_empty() { "tapterm-cc".to_string() } else { c }
 }
 
 // ---- keystroke hex encoding (`send-keys -H`) ---------------------------------
@@ -322,6 +362,7 @@ struct Parser {
     windows: BTreeMap<u32, String>,            // window id -> name
     layouts: HashMap<u32, String>,             // window id -> raw layout string
     known_panes: HashSet<u32>,                 // panes already seeded via capture-pane
+    raw_head: String,                          // pre-bootstrap host output (diagnostics)
 }
 
 impl Parser {
@@ -335,12 +376,16 @@ impl Parser {
             windows: BTreeMap::new(),
             layouts: HashMap::new(),
             known_panes: HashSet::new(),
+            raw_head: String::new(),
         }
     }
 
     fn feed_bytes(&mut self, bytes: &[u8]) -> ParserOut {
         let mut out = ParserOut::default();
         self.buf.extend_from_slice(bytes);
+        if !self.bootstrapped && self.raw_head.len() < 2048 {
+            self.raw_head.push_str(&String::from_utf8_lossy(bytes));
+        }
         loop {
             let nl = match self.buf.iter().position(|&b| b == b'\n') {
                 Some(p) => p,
